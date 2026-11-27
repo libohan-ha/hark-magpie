@@ -167,19 +167,20 @@ test("hark: waits for every image attachment before sending", async () => {
   assert.equal(polls, 2)
 })
 
-test("hark: image-only messages upload before clicking send without setting text", async () => {
+test("hark: image-only messages upload before clicking send with an empty composer", async () => {
   const hark = new Hark({})
   const calls = []
   const bytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
   const page = {
     js: async (script) => {
+      if (script.includes("window.location.pathname")) return false
+      if (script.includes("btn.click()")) { calls.push("send"); return "clicked" }
+      if (script.includes("HTMLTextAreaElement")) { calls.push("empty-text"); assert.ok(script.endsWith(')("")')); return 0 }
       if (script.includes("__reactProps")) return JSON.stringify({ cnt: 0, txt: "answer", streaming: false })
       if (script.includes("DataTransfer")) {
         calls.push("images")
         return "triggered"
       }
-      if (script.includes("window.location.pathname")) return false
-      if (script.includes("data-circle-loader")) return JSON.stringify({ state: "ready", count: 1 })
       if (script.includes("message-list")) return JSON.stringify([])
       if (script.includes("textarea")) return "ready"
       return null
@@ -187,9 +188,11 @@ test("hark: image-only messages upload before clicking send without setting text
   }
   hark.ensurePage = async () => ({ page })
   hark.acct = () => ({ busy: false })
-  hark.chatTimeoutMs = 300
-  await hark.chatStream({ id: "test" }, "", { images: [{ filename: "image-1.png", mime: "image/png", bytes }], signal: new AbortController().signal }).catch(() => {})
-  assert.equal(calls[0], "images")
+  const evaluate = page.js
+  page.js = async script => script.includes(".espofy1") ? JSON.stringify({ state: calls.includes("images") ? "ready" : "pending", count: calls.includes("images") ? 1 : 0 }) : evaluate(script)
+  hark.chatTimeoutMs = 0
+  await hark.chatStream({ id: "test" }, "", { images: [{ filename: "image-1.png", mime: "image/png", bytes }], signal: new AbortController().signal })
+  assert.deepEqual(calls, ["images", "empty-text", "send"])
 })
 
 test("paths: dataDir per OS and private files", () => {
@@ -804,6 +807,9 @@ test("server: uploads only latest-user original images, including image-only mes
     body: JSON.stringify({ stream: false, messages: [{ role: "user", content: [{ type: "text", text: "OLD_TEXT" }, { type: "image_url", image_url: { url: old } }] }, { role: "user", content }] }),
   })
   try {
+    const invalid = await post([{ type: "image_url", image_url: { url: "data:image/png;base64,bm90LWFuLWltYWdl" } }])
+    assert.equal(invalid.status, 400)
+    await invalid.json()
     const mixed = await post([{ type: "text", text: "CURRENT_TEXT" }, { type: "image_url", image_url: { url: current } }])
     assert.equal(mixed.status, 200)
     await mixed.json()

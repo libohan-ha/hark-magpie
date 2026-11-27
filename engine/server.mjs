@@ -125,6 +125,7 @@ export function createServer({
     try {
       images = await resolveImages(latestUserContent(payload.messages).content, { fetchImpl: hark.fetchImpl || fetch, signal: ac.signal })
     } catch (err) {
+      busy.delete(acct.id)
       if (err instanceof ImageInputError) throw new HttpError(400, err.message)
       throw err
     }

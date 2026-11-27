@@ -235,21 +235,37 @@ const ATTACH_TEXT_JS = (filename, content) => `(function(name, txt){
   var input = document.querySelector('input[type="file"]');
   if (!input) return 'no-input';
   var dt = new DataTransfer();
-  dt.items.add(new File([txt], name, { type: 'text/plain' }));
+  var file = new File([txt], name, { type: 'text/plain' });
+  (globalThis.__harkRelayFiles ||= new Set()).add(file);
+  dt.items.add(file);
   input.files = dt.files;
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return 'triggered';
 })(${JSON.stringify(filename)}, ${JSON.stringify(content)})`
 
-const ATTACH_STATUS_JS = `(function(){
+export const ATTACH_STATUS_JS = `(function(){
   var box = document.querySelector('._7ol3wd2, [data-composer-pill]') || document;
   var err = box.querySelector('._7ol3wdl._7ol3wdm');
   if (err && (err.innerText || '').trim()) return JSON.stringify({ state: 'error', error: err.innerText.trim() });
-  var cards = box.querySelectorAll('.espofy5');
-  var loader = box.querySelector('[data-circle-loader]');
-  if (cards.length && !loader) return JSON.stringify({ state: 'ready', count: cards.length });
-  if (cards.length || loader) return JSON.stringify({ state: 'uploading', count: cards.length });
-  return JSON.stringify({ state: 'pending' });
+  var cards = Array.from(box.querySelectorAll('.espofy1'));
+  var attachments = cards.map(function(card){
+    var key = Object.keys(card).find(function(key){ return key.startsWith('__reactProps$'); });
+    var children = [card[key]?.children].flat(Infinity);
+    return children.find(function(child){ return child?.props?.attachment; })?.props.attachment;
+  });
+  var failed = attachments.some(function(attachment){ return attachment?.status === 'error' || attachment?.status === 'failed'; });
+  var ready = cards.length > 0 && attachments.every(function(attachment){ return attachment?.status === 'complete'; });
+  return JSON.stringify({ state: failed ? 'error' : ready ? 'ready' : cards.length ? 'uploading' : 'pending', count: cards.length });
+})()`
+
+export const CLEANUP_ATTACHMENTS_JS = `(function(){
+  var box = document.querySelector('._7ol3wd2, [data-composer-pill]');
+  if (!box) return;
+  Array.from(box.querySelectorAll('.espofy1')).forEach(function(card){
+    var key = Object.keys(card).find(function(key){ return key.startsWith('__reactProps$'); });
+    var child = [card[key]?.children].flat(Infinity).find(function(child){ return child?.props?.attachment; });
+    if (globalThis.__harkRelayFiles?.has(child?.props.attachment.file)) card.querySelector('button')?.click();
+  });
 })()`
 
 export const ATTACH_BINARY_JS = (images) => `(function(files){
@@ -257,7 +273,9 @@ export const ATTACH_BINARY_JS = (images) => `(function(files){
   if (!input) return 'no-input';
   var dt = new DataTransfer();
   for (var i = 0; i < files.length; i++) {
-    dt.items.add(new File([new Uint8Array(files[i].bytes)], files[i].name, { type: files[i].mime }));
+    var file = new File([new Uint8Array(files[i].bytes)], files[i].name, { type: files[i].mime });
+    (globalThis.__harkRelayFiles ||= new Set()).add(file);
+    dt.items.add(file);
   }
   input.files = dt.files;
   input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -739,20 +757,10 @@ export class Hark {
   }
 
   async attachTextFile(page, content, filename = "prompt-context.txt") {
+    const existing = JSON.parse(await page.js(ATTACH_STATUS_JS))
     const res = await page.js(ATTACH_TEXT_JS(filename, content), { timeoutMs: 15_000 }).catch(() => "err")
     if (res !== "triggered") return false
-    const deadline = Date.now() + 20_000
-    while (Date.now() < deadline) {
-      await sleep(250)
-      const raw = await page.js(ATTACH_STATUS_JS).catch(() => null)
-      if (!raw) continue
-      try {
-        const st = JSON.parse(raw)
-        if (st.state === "ready") return true
-        if (st.state === "error") return false
-      } catch {}
-    }
-    return false
+    return this.waitForAttachments(page, (existing.count || 0) + 1, 20_000)
   }
 
   async waitForAttachments(page, expectedCount, timeoutMs = 30_000) {
@@ -774,6 +782,8 @@ export class Hark {
     const a = this.acct(account.id)
     if (a.busy) throw new GenerationError("账号正忙 (maxConcurrency: 1)")
     a.busy = true
+    let uploadPage
+    let submitted = false
     try {
       const { page } = await this.ensurePage(account)
       if (signal?.aborted) throw new Error("aborted")
@@ -782,18 +792,24 @@ export class Hark {
       const isSignedOut = await page.js(SIGNED_OUT_CHECK_JS).catch(() => false)
       if (isSignedOut) throw new AuthError("检测到未登录状态，需要重新登录")
 
+      const existing = JSON.parse(await page.js(ATTACH_STATUS_JS))
+      if (existing.count) throw new GenerationError("Hark 草稿已有附件，请先在网页处理已有附件后重试")
+      uploadPage = page
+
       if (images.length) {
         const attached = await page.js(ATTACH_BINARY_JS(images), { timeoutMs: 15_000 }).catch(() => "err")
         if (attached !== "triggered") throw new GenerationError("Hark 图片附件未能上传")
         if (!(await this.waitForAttachments(page, images.length))) throw new GenerationError("Hark 图片附件上传未完成")
       }
+      if (signal?.aborted) throw new Error("aborted")
 
       // Handle Hark's 40,000-character textarea limit: attach full context as prompt-context.txt if needed
       let composerText = prompt
       const plan = splitForInput(prompt, lastPrompt)
       if (plan.attachmentText) {
         const ok = await this.attachTextFile(page, plan.attachmentText, "prompt-context.txt")
-        composerText = ok ? plan.text : fitWithinLimit(prompt, lastPrompt)
+        if (!ok) throw new GenerationError("Hark 文本附件上传未完成")
+        composerText = plan.text
       }
 
       // Snapshot existing bubble IDs before sending so previous turns never leak into this response
@@ -830,6 +846,7 @@ export class Hark {
           }).catch(() => {})
         }
       }
+      submitted = true
 
       let sent = ""
       let lastTxt = ""
@@ -882,6 +899,10 @@ export class Hark {
 
       return sent
     } finally {
+      if (uploadPage) {
+        if (!submitted) await uploadPage.js(CLEANUP_ATTACHMENTS_JS).catch(() => {})
+        await uploadPage.js('globalThis.__harkRelayFiles?.clear()').catch(() => {})
+      }
       a.busy = false
     }
   }
