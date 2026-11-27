@@ -3,7 +3,6 @@ import http from "node:http"
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import { AuthError, expiryMs, QuotaError, renewSession } from "./hark.mjs"
 import { buildPrompt, PromptError } from "./prompt.mjs"
-import { functions, parseCalls, TOOLS_REMINDER, toolsPrompt } from "./tools.mjs"
 import { importSession } from "./import-chrome.mjs"
 import { VERSION } from "./version.mjs"
 
@@ -112,14 +111,6 @@ export function createServer({
       if (err instanceof PromptError) throw new HttpError(400, err.message)
       throw err
     }
-    const toolNote = toolsPrompt(payload.tools, payload.tool_choice)
-    if (toolNote) {
-      prompt = {
-        ...prompt,
-        full: `${prompt.full}\n\n${toolNote}`,
-        last: prompt.last && `${prompt.last}\n\n${TOOLS_REMINDER}`,
-      }
-    }
     if (busy.has(acct.id)) throw new HttpError(429, "account busy")
     busy.add(acct.id)
     const session = String(req.headers["x-hark-session"] || "").trim()
@@ -145,8 +136,6 @@ export function createServer({
       const fullReply = await hark.chatStream(acct, prompt.full, {
         lastPrompt: prompt.last,
         signal: ac.signal,
-        tools: payload.tools,
-        toolChoice: payload.tool_choice,
         onChunk: (delta) => {
           text += delta
           if (stream) {
@@ -157,29 +146,15 @@ export function createServer({
       })
 
       const whole = fullReply || text
-      const { calls, text: cleanText } = toolNote ? parseCalls(whole, payload.tools) : { calls: [], text: whole }
-      const toolCalls = calls.map((c) => ({
-        id: `call_${randomUUID().replaceAll("-", "").slice(0, 24)}`,
-        type: "function",
-        function: c,
-      }))
-      const finish = toolCalls.length ? "tool_calls" : "stop"
 
       if (!stream) {
-        const message = { role: "assistant", content: toolCalls.length ? cleanText || null : whole }
-        if (toolCalls.length) message.tool_calls = toolCalls
-        json(res, 200, { id, object: "chat.completion", created, model: MODEL, choices: [{ index: 0, message, finish_reason: finish }] })
+        const message = { role: "assistant", content: whole }
+        json(res, 200, { id, object: "chat.completion", created, model: MODEL, choices: [{ index: 0, message, finish_reason: "stop" }] })
         return
       }
 
       begin()
-      if (toolCalls.length) {
-        toolCalls.forEach((c, index) => {
-          res.write(chunk({ tool_calls: [{ index, id: c.id, type: "function", function: { name: c.function.name, arguments: "" } }] }))
-          res.write(chunk({ tool_calls: [{ index, function: { arguments: c.function.arguments } }] }))
-        })
-      }
-      res.write(chunk({}, finish))
+      res.write(chunk({}, "stop"))
       res.end("data: [DONE]\n\n")
     } catch (err) {
       if (err instanceof AuthError) throw new HttpError(401, err.message)

@@ -219,7 +219,7 @@ export function fitWithinLimit(full, last = "", limit = HARK_MAX_CHARS) {
 export function splitForInput(full, last = "", limit = HARK_MAX_CHARS) {
   const f = String(full || "")
   if (f.length <= limit) return { text: f, attachmentText: "" }
-  const lead = "请先完整阅读随附的 prompt-context.txt 文件（包含完整的系统设定、历史上下文与工具规范，严格按其中要求作答），并处理下面当前请求：\n\n"
+  const lead = "请先完整阅读随附的 prompt-context.txt 文件（包含本次对话的历史上下文），并处理下面当前请求：\n\n"
   const budget = Math.max(1000, limit - lead.length)
   const l = String(last || "").trim()
   const body = l
@@ -727,7 +727,7 @@ export class Hark {
     return false
   }
 
-  async chatStream(account, prompt, { lastPrompt = "", signal, onChunk, tools, toolChoice } = {}) {
+  async chatStream(account, prompt, { lastPrompt = "", signal, onChunk } = {}) {
     const a = this.acct(account.id)
     if (a.busy) throw new GenerationError("账号正忙 (maxConcurrency: 1)")
     a.busy = true

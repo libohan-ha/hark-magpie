@@ -9,61 +9,43 @@ import test from "node:test"
 import { devToolsActivePortCandidates, findExistingBrowser, parseDevToolsActivePort } from "../engine/browser.mjs"
 import { CDP } from "../engine/cdp.mjs"
 import { buildPrompt } from "../engine/prompt.mjs"
-import { functions, parseCalls, toolsPrompt } from "../engine/tools.mjs"
 import { AuthError, HARK_MAX_CHARS, Hark, POLL_JS, expiryMs, fitWithinLimit, parseSetCookies, renewSession, settle, splitForInput, usageCard } from "../engine/hark.mjs"
 import { createServer } from "../engine/server.mjs"
 import { dataDir, engineKey, writePrivate } from "../engine/paths.mjs"
 import { Store, parseCookieString } from "../engine/store.mjs"
 import { VERSION } from "../engine/version.mjs"
 
-test("prompt: a lone user message goes as is; history becomes formatted turns", () => {
+test("prompt: relays only user and ordinary assistant turns without agent instructions or tool rounds", () => {
   const lone = buildPrompt([{ role: "user", content: "hello" }])
   assert.equal(lone.full, "hello")
   assert.equal(lone.last, "hello")
   assert.equal(lone.turns, 1)
 
   const multi = buildPrompt([
-    { role: "system", content: "You are a helpful assistant" },
+    { role: "system", content: "UPSTREAM_SYSTEM_MARKER" },
+    { role: "developer", content: "UPSTREAM_DEVELOPER_MARKER" },
     { role: "user", content: "question" },
     { role: "assistant", content: "answer" },
+    { role: "assistant", content: "", tool_calls: [{ id: "call-1", function: { name: "shell", arguments: "UPSTREAM_TOOL_CALL_MARKER" } }] },
+    { role: "tool", tool_call_id: "call-1", content: "UPSTREAM_TOOL_RESULT_MARKER" },
     { role: "user", content: "followup" },
   ])
-  assert.match(multi.full, /背景与任务设定：/)
   assert.match(multi.full, /用户：\nquestion/)
   assert.match(multi.full, /助手：\nanswer/)
   assert.match(multi.full, /用户：\nfollowup/)
+  assert.doesNotMatch(multi.full, /UPSTREAM_(SYSTEM|DEVELOPER|TOOL_CALL|TOOL_RESULT)_MARKER/)
   assert.equal(multi.last, "followup")
   assert.equal(multi.turns, 3)
 })
 
-test("tools: prompt generation and parsing tool_call blocks", () => {
-  const tools = [
-    {
-      type: "function",
-      function: {
-        name: "get_weather",
-        description: "Get weather for city",
-        parameters: {
-          type: "object",
-          properties: {
-            city: { type: "string", description: "City name" },
-          },
-          required: ["city"],
-        },
-      },
-    },
-  ]
-  const prompt = toolsPrompt(tools, "auto")
-  assert.match(prompt, /get_weather/)
-  assert.match(prompt, /City name/)
-
-  const rawAssistant = '让我为你查询天气：\n```tool_call\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n```\n请稍候。'
-  const parsed = parseCalls(rawAssistant, tools)
-  assert.equal(parsed.calls.length, 1)
-  assert.equal(parsed.calls[0].name, "get_weather")
-  assert.deepEqual(JSON.parse(parsed.calls[0].arguments), { city: "Tokyo" })
-  assert.match(parsed.text, /让我为你查询天气：/)
-  assert.match(parsed.text, /请稍候。/)
+test("prompt: preserves user-authored code and markup verbatim and rejects agent-only input", () => {
+  const userText = 'Explain <tool_call>{"name":"USER_XML_MARKER"}</tool_call> and ```tool_call\nUSER_CODE_MARKER\n```'
+  assert.equal(buildPrompt([{ role: "user", content: userText }]).full, userText)
+  assert.throws(() => buildPrompt([
+    { role: "system", content: "UPSTREAM_SYSTEM_MARKER" },
+    { role: "assistant", content: "answer without a user" },
+    { role: "tool", content: "UPSTREAM_TOOL_RESULT_MARKER" },
+  ]), /no user message/)
 })
 
 test("settle: streams delta and settles on final", () => {
@@ -523,6 +505,81 @@ test("server: POST /v1/import syncs live store and closes stale account on re-im
   } finally {
     await new Promise((r) => server.close(r))
     await new Promise((r) => upstream.close(r))
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("server: pure chat strips agent payloads before long attachments and returns plain text", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "hark-pure-chat-"))
+  const store = new Store(path.join(tmpDir, "accounts.json"))
+  const account = store.add({ "__Secure-hark.session_token": "test-token" }, { "__Secure-hark.session_token": 1800000000 }, "Tester", "test-user")
+  const outbound = []
+  const reply = 'Plain reply\n```tool_call\n{"name":"not_a_real_tool","arguments":{}}\n```'
+  const server = createServer({
+    hark: {
+      chatStream: async (_account, prompt, { lastPrompt, onChunk }) => {
+        outbound.push(splitForInput(prompt, lastPrompt))
+        onChunk(reply)
+        return reply
+      },
+    },
+    logins: { start: async () => "id", get: () => null },
+    store,
+    key: "test-key",
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const chat = (body) => fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { authorization: "Bearer test-key", "x-hark-account": account.handle, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  })
+  const messages = [
+    { role: "system", content: "UPSTREAM_SYSTEM_MARKER" },
+    { role: "developer", content: [{ type: "text", text: "UPSTREAM_DEVELOPER_MARKER" }] },
+    { role: "user", content: [{ type: "text", text: "first user" }] },
+    { role: "assistant", content: "ordinary history" },
+    { role: "assistant", content: "keep this assistant text", tool_calls: [{ id: "call-1", function: { name: "shell", arguments: "UPSTREAM_TOOL_CALL_MARKER" } }] },
+    { role: "tool", tool_call_id: "call-1", content: "UPSTREAM_TOOL_RESULT_MARKER" },
+    { role: "user", content: "USER_QUESTION_MARKER" },
+  ]
+  const tools = [{ type: "function", function: { name: "UPSTREAM_TOOL_DEFINITION_MARKER", description: "agent only" } }]
+
+  try {
+    const plain = await chat({ messages, tools, tool_choice: "required", stream: false })
+    assert.equal(plain.status, 200)
+    const plainBody = await plain.json()
+    assert.equal(plainBody.choices[0].message.content, reply)
+    assert.equal(plainBody.choices[0].message.tool_calls, undefined)
+    assert.equal(plainBody.choices[0].finish_reason, "stop")
+
+    const streamed = await chat({ messages, tools, stream: true })
+    assert.equal(streamed.status, 200)
+    const sse = await streamed.text()
+    assert.match(sse, /Plain reply/)
+    assert.doesNotMatch(sse, /"tool_calls"/)
+    assert.match(sse, /"finish_reason":"stop"/)
+
+    const longUser = `USER_LONG_START_MARKER\n${"clean user text\n".repeat(3000)}USER_LONG_END_MARKER`
+    const longResponse = await chat({ messages: [{ role: "system", content: "UPSTREAM_LONG_SYSTEM_MARKER" }, { role: "user", content: longUser }], tools, stream: false })
+    assert.equal(longResponse.status, 200)
+    await longResponse.json()
+
+    for (const plan of outbound) {
+      const sent = `${plan.text}\n${plan.attachmentText}`
+      assert.doesNotMatch(sent, /UPSTREAM_[A-Z_]+_MARKER/)
+      assert.match(sent, /USER_QUESTION_MARKER|USER_LONG_START_MARKER/)
+      assert.match(sent, /ordinary history|USER_LONG_END_MARKER/)
+    }
+    assert.ok(outbound[2].attachmentText.includes("USER_LONG_END_MARKER"))
+    assert.ok(outbound[2].attachmentText.length > HARK_MAX_CHARS)
+
+    const empty = await chat({ messages: [{ role: "system", content: "UPSTREAM_SYSTEM_MARKER" }, { role: "tool", content: "UPSTREAM_TOOL_RESULT_MARKER" }], tools, stream: false })
+    assert.equal(empty.status, 400)
+    assert.match((await empty.json()).error.message, /no user message/)
+    assert.equal(outbound.length, 3)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
     rmSync(tmpDir, { recursive: true, force: true })
   }
 })

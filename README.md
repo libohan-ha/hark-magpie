@@ -13,12 +13,12 @@
 </p>
 
 > [!WARNING]
-> **重要限制说明：Hark 官方策略不支持当作其他应用背后的模型来用**
+> **纯聊天转发：不提供本地 Agent 工具执行能力**
 >
 > - **✅ 可正常使用**：纯问答、代码生成、常规 OpenAI Chat Completions 对话（如 Python/JS SDK 调用、普通对话窗口、总结翻译等）。
-> - **⚠️ 受 Hark 官方限制（Agent / 工具调用不可靠）**：Hark 模型内置了官方政策限制——当请求携带完整的外部 IDE / Agent 系统提示词（如 Codex、OpenCode、Zed Agent 模式）或大量工具调用定义（Tool Definitions）时，Hark 往往会主动拒答并提示：<br>
->   *“Hark 不支持当作其他应用背后的模型来用，你直接在这里说想完成什么，我就帮你做。”*
-> - 插件本身虽实现了超长文本自动转附件（`prompt-context.txt`）与 `tool_call` 协议映射，但无法绕过 Hark 模型层面的策略拦截，因此**不建议用于重度 Agent / 工具调用工作流**。
+> - **仅转发真实对话**：发送前按消息角色移除 system/developer 指令、工具定义、工具调用和工具执行结果，保留真实用户消息与普通助手历史；`tools`、`tool_choice` 等工具字段会被安全忽略。
+> - **附件同样清理**：超过 36,000 字时，先完成上述过滤，再将清理后的上下文生成 `prompt-context.txt`，不会把上游 Agent 指令带进附件。
+> - 响应始终作为普通助手文本返回，不把文本解析成 `tool_calls`，也不代表本地客户端执行工具。
 
 ---
 
@@ -58,7 +58,7 @@ magpie provider test hark-web
 也可以在任何兼容 OpenAI 格式的客户端中使用 `http://127.0.0.1:18622/v1` 作为接口基地址（认证头 `Authorization: Bearer <engine.key>`，账号头 `X-Hark-Account: <handle>`）。
 
 - **纯问答 / 代码生成**：通过 OpenAI SDK、普通 Chat 客户端发送对话请求，可稳定正常返回（支持多气泡代码卡片合并、超 36,000 字自动转为 `prompt-context.txt` 附件绕过输入框 40,000 字限制）。
-- **Agent / 工具调用模式（如 `magpie codex hark-web/hark`、`magpie opencode hark-web/hark`、Zed Agent 等）**：受 Hark 官方策略限制，模型遇到外部 Agent 的系统规则或工具注入提示时，通常会直接拒绝执行（提示“Hark 不支持当作其他应用背后的模型来用”）。因此不建议将 Hark 用作代码 Agent 背后的驱动模型。
+- **Agent 客户端中的聊天**：Codex、OpenCode 等客户端仍可发送普通问答，但本插件会剥离其系统/开发者指令与工具数据，只把真实用户消息和普通助手历史交给 Hark。插件不提供工具调用或本地操作能力。
 
 ## 登录方式
 
@@ -96,15 +96,16 @@ node engine/import-chrome.mjs 9222
 - `engine.key`：Magpie 与本机引擎通信的密钥
 - `engine.log`：请求与运行日志（自动轮转）
 
-## 工具调用（Tool Calling · 受 Hark 官方策略限制）
+## 纯聊天转发与工具字段
 
-Hark 网页本身没有开放函数调用接口，插件层虽然提供了提示词映射机制：
-1. 请求包含 `tools` 时，插件将工具签名注入到提示词中；
-2. 引导模型使用 `tool_call` 代码块返回调用意图；
-3. 引擎在输出中捕获并解析为 OpenAI `tool_calls` 结构化响应；
-4. 工具执行结果以标记上下文形式回传给后续轮次。
+本插件只转发用户消息与普通助手对话历史。它根据 OpenAI 消息的角色和结构过滤输入，不会用关键字扫描或删除用户正文中的代码、XML、引用等内容：
+1. 忽略 system、developer、tool 等角色的消息；
+2. 不转发 assistant 消息中的 `tool_calls`，但保留同条消息的正常文本内容；
+3. 安全忽略请求级 `tools`、`tool_choice` 等字段，不注入工具提示词；
+4. stream 与非 stream 响应均返回普通助手文本，`finish_reason` 为 `stop`；
+5. 过滤后没有任何用户消息时返回 HTTP 400，不注入替代指令。
 
-> **注意**：由于 Hark 官方模型自身策略限制，检测到外部应用的系统提示词或工具指令时，模型可能会拒绝合作并返回 *“Hark 不支持当作其他应用背后的模型来用”*。该限制来自 Hark 服务端模型策略，纯问答 / 代码生成不受影响，但**无法保证 Agent / 工具调用模式可用**。
+长文本附件也在过滤完成后生成，因此网页正文和 `prompt-context.txt` 使用同一份已清理的对话内容。
 
 ## 额度卡片（Usage Card）
 

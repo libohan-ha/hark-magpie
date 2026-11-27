@@ -209,7 +209,7 @@ test("config registers provider and models", async () => {
     await env.hooks.config(cfg)
     assert.ok(cfg.provider["hark-web"])
     assert.ok(cfg.provider["hark-web"].models.hark)
-    assert.equal(cfg.provider["hark-web"].models.hark.tool_call, true)
+    assert.equal(cfg.provider["hark-web"].models.hark.tool_call, false)
   } finally {
     await env.close()
   }
