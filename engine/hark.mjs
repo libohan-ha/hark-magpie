@@ -245,12 +245,24 @@ const ATTACH_STATUS_JS = `(function(){
   var box = document.querySelector('._7ol3wd2, [data-composer-pill]') || document;
   var err = box.querySelector('._7ol3wdl._7ol3wdm');
   if (err && (err.innerText || '').trim()) return JSON.stringify({ state: 'error', error: err.innerText.trim() });
-  var card = box.querySelector('.espofy5');
-  var loader = box.querySelector('.espofy5 [data-circle-loader], ._7ol3wd2 [data-circle-loader]');
-  if (card && !loader) return JSON.stringify({ state: 'ready' });
-  if (card || loader) return JSON.stringify({ state: 'uploading' });
+  var cards = box.querySelectorAll('.espofy5');
+  var loader = box.querySelector('[data-circle-loader]');
+  if (cards.length && !loader) return JSON.stringify({ state: 'ready', count: cards.length });
+  if (cards.length || loader) return JSON.stringify({ state: 'uploading', count: cards.length });
   return JSON.stringify({ state: 'pending' });
 })()`
+
+export const ATTACH_BINARY_JS = (images) => `(function(files){
+  var input = document.querySelector('input[type="file"]');
+  if (!input) return 'no-input';
+  var dt = new DataTransfer();
+  for (var i = 0; i < files.length; i++) {
+    dt.items.add(new File([new Uint8Array(files[i].bytes)], files[i].name, { type: files[i].mime }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return 'triggered';
+})(${JSON.stringify(images.map((image) => ({ name: image.filename, mime: image.mime, bytes: Array.from(image.bytes) })))})`
 
 const SETTER_JS = (text) => `(function(t){
   var ta = document.querySelector('textarea');
@@ -743,7 +755,22 @@ export class Hark {
     return false
   }
 
-  async chatStream(account, prompt, { lastPrompt = "", signal, onChunk } = {}) {
+  async waitForAttachments(page, expectedCount, timeoutMs = 30_000) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      await sleep(250)
+      const raw = await page.js(ATTACH_STATUS_JS).catch(() => null)
+      if (!raw) continue
+      try {
+        const status = JSON.parse(raw)
+        if (status.state === "ready" && status.count >= expectedCount) return true
+        if (status.state === "error") return false
+      } catch {}
+    }
+    return false
+  }
+
+  async chatStream(account, prompt, { lastPrompt = "", images = [], signal, onChunk } = {}) {
     const a = this.acct(account.id)
     if (a.busy) throw new GenerationError("账号正忙 (maxConcurrency: 1)")
     a.busy = true
@@ -754,6 +781,12 @@ export class Hark {
       // Check signed out
       const isSignedOut = await page.js(SIGNED_OUT_CHECK_JS).catch(() => false)
       if (isSignedOut) throw new AuthError("检测到未登录状态，需要重新登录")
+
+      if (images.length) {
+        const attached = await page.js(ATTACH_BINARY_JS(images), { timeoutMs: 15_000 }).catch(() => "err")
+        if (attached !== "triggered") throw new GenerationError("Hark 图片附件未能上传")
+        if (!(await this.waitForAttachments(page, images.length))) throw new GenerationError("Hark 图片附件上传未完成")
+      }
 
       // Handle Hark's 40,000-character textarea limit: attach full context as prompt-context.txt if needed
       let composerText = prompt

@@ -5,6 +5,7 @@ import { AuthError, expiryMs, QuotaError, renewSession } from "./hark.mjs"
 import { buildPrompt, PromptError } from "./prompt.mjs"
 import { importSession } from "./import-chrome.mjs"
 import { VERSION } from "./version.mjs"
+import { ImageInputError, latestUserContent, resolveImages } from "./images.mjs"
 
 export { VERSION }
 export const MODEL = "hark"
@@ -33,7 +34,7 @@ function fail(res, status, message) {
   json(res, status, { error: { message, type: status === 401 ? "authentication_error" : status === 429 ? "rate_limit_error" : "engine_error" } })
 }
 
-async function body(req, limit = 8 << 20) {
+async function body(req, limit = 128 << 20) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
@@ -120,6 +121,13 @@ export function createServer({
     const created = Math.floor(Date.now() / 1000)
     const ac = new AbortController()
     res.on("close", () => { if (!res.writableFinished) ac.abort() })
+    let images
+    try {
+      images = await resolveImages(latestUserContent(payload.messages).content, { fetchImpl: hark.fetchImpl || fetch, signal: ac.signal })
+    } catch (err) {
+      if (err instanceof ImageInputError) throw new HttpError(400, err.message)
+      throw err
+    }
 
     let started = false
     let text = ""
@@ -135,6 +143,7 @@ export function createServer({
     try {
       const fullReply = await hark.chatStream(acct, prompt.full, {
         lastPrompt: prompt.last,
+        images,
         signal: ac.signal,
         onChunk: (delta) => {
           text += delta

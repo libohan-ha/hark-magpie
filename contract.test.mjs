@@ -210,6 +210,8 @@ test("config registers provider and models", async () => {
     assert.ok(cfg.provider["hark-web"])
     assert.ok(cfg.provider["hark-web"].models.hark)
     assert.equal(cfg.provider["hark-web"].models.hark.tool_call, false)
+    assert.deepEqual(cfg.provider["hark-web"].models.hark.modalities.input, ["text", "image"])
+    assert.deepEqual(cfg.provider["hark-web"].models["hark-chat"].modalities.input, ["text", "image"])
   } finally {
     await env.close()
   }

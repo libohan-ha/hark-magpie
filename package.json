@@ -1,7 +1,7 @@
 {
   "name": "magpie-hark-web",
-  "version": "0.2.2",
-  "description": "Magpie provider plugin for hark.com: browser sign-in, existing Chrome sessions, latest-user-message forwarding, and usage card",
+  "version": "0.2.3",
+  "description": "Magpie provider plugin for hark.com: browser sign-in, original image uploads, latest-user-message forwarding, and usage card",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

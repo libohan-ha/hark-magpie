@@ -9,8 +9,9 @@ import test from "node:test"
 import { devToolsActivePortCandidates, findExistingBrowser, parseDevToolsActivePort } from "../engine/browser.mjs"
 import { CDP } from "../engine/cdp.mjs"
 import { buildPrompt } from "../engine/prompt.mjs"
-import { AuthError, HARK_MAX_CHARS, Hark, POLL_JS, expiryMs, fitWithinLimit, parseSetCookies, renewSession, settle, splitForInput, usageCard } from "../engine/hark.mjs"
+import { ATTACH_BINARY_JS, AuthError, HARK_MAX_CHARS, Hark, POLL_JS, expiryMs, fitWithinLimit, parseSetCookies, renewSession, settle, splitForInput, usageCard } from "../engine/hark.mjs"
 import { createServer } from "../engine/server.mjs"
+import { latestUserContent, resolveImages } from "../engine/images.mjs"
 import { dataDir, engineKey, writePrivate } from "../engine/paths.mjs"
 import { Store, parseCookieString } from "../engine/store.mjs"
 import { VERSION } from "../engine/version.mjs"
@@ -65,6 +66,130 @@ test("settle: streams delta and settles on final", () => {
 
   const step3 = settle(sent, "Hello world!", true)
   assert.equal(step3.delta, "")
+})
+
+test("images: selects only the latest user and preserves original data-URL bytes", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  const gif = Buffer.from("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b", "hex")
+  const old = `data:image/png;base64,${Buffer.from("OLD_IMAGE").toString("base64")}`
+  const selected = latestUserContent([
+    { role: "user", content: [{ type: "text", text: "OLD_TEXT" }, { type: "image_url", image_url: { url: old } }] },
+    { role: "assistant", content: "OLD_ASSISTANT" },
+    { role: "user", content: [{ type: "input_text", text: "CURRENT_TEXT" }, { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }, { type: "input_image", image_url: `data:image/gif;base64,${gif.toString("base64")}` }] },
+  ])
+  assert.equal(selected.text, "CURRENT_TEXT")
+  const images = await resolveImages(selected.content)
+  assert.equal(images.length, 2)
+  assert.deepEqual(images[0].bytes, png)
+  assert.equal(images[0].mime, "image/png")
+  assert.equal(images[0].filename, "image-1.png")
+  assert.deepEqual(images[1].bytes, gif)
+  assert.equal(images[1].mime, "image/gif")
+  assert.ok(!JSON.stringify(selected).includes("OLD_TEXT"))
+})
+
+test("images: supports JPEG and WebP plus OpenAI and Anthropic image shapes", async () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1])
+  const webp = Buffer.from("524946460400000057454250", "hex")
+  const images = await resolveImages([
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${jpeg.toString("base64")}` } },
+    { type: "image", source: { type: "base64", media_type: "image/webp", data: webp.toString("base64") } },
+  ])
+  assert.equal(images.length, 2)
+  assert.deepEqual(images[0].bytes, jpeg)
+  assert.equal(images[0].filename, "image-1.jpg")
+  assert.deepEqual(images[1].bytes, webp)
+  assert.equal(images[1].filename, "image-2.webp")
+})
+
+test("images: allows image-only input and rejects local files and private remote targets", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  const only = latestUserContent([{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] }])
+  assert.equal(only.text, "")
+  assert.equal((await resolveImages(only.content)).length, 1)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "file:///etc/passwd" } }]), /only data, http, or https/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "http://127.0.0.1/private.png" } }]), /private|local/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "http://localhost/private.png" } }]), /private|local/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "http://[::ffff:127.0.0.1]/private.png" } }]), /private|local/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "https://user:secret@example.com/image.png" } }]), /credentials/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "data:image/png;base64,NOT_AN_IMAGE" } }]), /base64|format/)
+})
+
+test("images: downloads public HTTP images without mutating MIME and enforces size limits", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  let requests = 0
+  const fetchImage = async (url) => {
+    requests++
+    assert.equal(url, "https://images.example/public.png")
+    return new Response(png, { status: 200, headers: { "content-type": "image/png; charset=binary" } })
+  }
+  const [image] = await resolveImages([{ type: "image_url", image_url: { url: "https://images.example/public.png" } }], { fetchImpl: fetchImage, lookup: async () => [{ address: "93.184.216.34" }] })
+  assert.equal(requests, 1)
+  assert.deepEqual(image.bytes, png)
+  assert.equal(image.mime, "image/png")
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: "https://images.example/not-image" } }], {
+    fetchImpl: async () => new Response("<html>secret</html>", { status: 200, headers: { "content-type": "text/html" } }),
+    lookup: async () => [{ address: "93.184.216.34" }],
+  }), /image content/)
+  await assert.rejects(() => resolveImages([{ type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }], { maxBytes: 8 }), /too large/)
+})
+
+test("hark: binary upload creates the original file bytes without logging base64", () => {
+  const bytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  let received
+  class FileMock {
+    constructor(parts, name, options) {
+      received = { parts, name, options }
+    }
+  }
+  class DataTransferMock {
+    constructor() { this.items = { add: (file) => { this.file = file } } }
+  }
+  const input = { dispatchEvent: () => {} }
+  const document = { querySelector: () => input }
+  const result = new Function("document", "File", "DataTransfer", "Uint8Array", `return ${ATTACH_BINARY_JS([{ filename: "image-1.png", mime: "image/png", bytes }])}`)(document, FileMock, DataTransferMock, Uint8Array)
+  assert.equal(result, "triggered")
+  assert.equal(received.name, "image-1.png")
+  assert.equal(received.options.type, "image/png")
+  assert.deepEqual(Buffer.from(received.parts[0]), bytes)
+})
+
+test("hark: waits for every image attachment before sending", async () => {
+  const hark = new Hark({})
+  let polls = 0
+  const page = {
+    js: async () => {
+      polls++
+      return JSON.stringify(polls === 1 ? { state: "uploading", count: 1 } : { state: "ready", count: 2 })
+    },
+  }
+  assert.equal(await hark.waitForAttachments(page, 2), true)
+  assert.equal(polls, 2)
+})
+
+test("hark: image-only messages upload before clicking send without setting text", async () => {
+  const hark = new Hark({})
+  const calls = []
+  const bytes = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  const page = {
+    js: async (script) => {
+      if (script.includes("__reactProps")) return JSON.stringify({ cnt: 0, txt: "answer", streaming: false })
+      if (script.includes("DataTransfer")) {
+        calls.push("images")
+        return "triggered"
+      }
+      if (script.includes("window.location.pathname")) return false
+      if (script.includes("data-circle-loader")) return JSON.stringify({ state: "ready", count: 1 })
+      if (script.includes("message-list")) return JSON.stringify([])
+      if (script.includes("textarea")) return "ready"
+      return null
+    },
+  }
+  hark.ensurePage = async () => ({ page })
+  hark.acct = () => ({ busy: false })
+  hark.chatTimeoutMs = 300
+  await hark.chatStream({ id: "test" }, "", { images: [{ filename: "image-1.png", mime: "image/png", bytes }], signal: new AbortController().signal }).catch(() => {})
+  assert.equal(calls[0], "images")
 })
 
 test("paths: dataDir per OS and private files", () => {
@@ -572,11 +697,13 @@ test("server: sends only the latest user message in short text and long attachme
   const store = new Store(path.join(tmpDir, "accounts.json"))
   const account = store.add({ "__Secure-hark.session_token": "test-token" }, { "__Secure-hark.session_token": 1800000000 }, "Tester", "test-user")
   const outbound = []
+  const outboundImages = []
   const reply = 'Plain reply\n```tool_call\n{"name":"not_a_real_tool","arguments":{}}\n```'
   const server = createServer({
     hark: {
-      chatStream: async (_account, prompt, { lastPrompt, onChunk }) => {
+      chatStream: async (_account, prompt, { lastPrompt, images, onChunk }) => {
         outbound.push(splitForInput(prompt, lastPrompt))
+        outboundImages.push(images)
         onChunk(reply)
         return reply
       },
@@ -634,6 +761,7 @@ test("server: sends only the latest user message in short text and long attachme
     assert.equal(outbound[0].text, "USER_QUESTION_MARKER")
     assert.equal(outbound[0].attachmentText, "")
     assert.equal(outbound[2].attachmentText, longUser)
+    assert.deepEqual(outboundImages, [[], [], []])
 
     const empty = await chat({ messages: [{ role: "system", content: "UPSTREAM_SYSTEM_MARKER" }, { role: "tool", content: "UPSTREAM_TOOL_RESULT_MARKER" }], tools, stream: false })
     assert.equal(empty.status, 400)
@@ -642,6 +770,53 @@ test("server: sends only the latest user message in short text and long attachme
     assert.equal(emptyLatest.status, 400)
     assert.match((await emptyLatest.json()).error.message, /no user message/)
     assert.equal(outbound.length, 3)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("server: uploads only latest-user original images, including image-only messages", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "hark-image-chat-"))
+  const store = new Store(path.join(tmpDir, "accounts.json"))
+  const account = store.add({ "__Secure-hark.session_token": "test-token" }, { "__Secure-hark.session_token": 1800000000 }, "Tester", "test-user")
+  const calls = []
+  const server = createServer({
+    hark: {
+      chatStream: async (_account, prompt, options) => {
+        calls.push({ prompt, images: options.images })
+        options.onChunk("image received")
+        return "image received"
+      },
+    },
+    logins: { start: async () => "id", get: () => null },
+    store,
+    key: "test-key",
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex")
+  const current = `data:image/png;base64,${png.toString("base64")}`
+  const old = `data:image/png;base64,${Buffer.from("OLD_IMAGE").toString("base64")}`
+  const post = (content) => fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { authorization: "Bearer test-key", "x-hark-account": account.handle, "content-type": "application/json" },
+    body: JSON.stringify({ stream: false, messages: [{ role: "user", content: [{ type: "text", text: "OLD_TEXT" }, { type: "image_url", image_url: { url: old } }] }, { role: "user", content }] }),
+  })
+  try {
+    const mixed = await post([{ type: "text", text: "CURRENT_TEXT" }, { type: "image_url", image_url: { url: current } }])
+    assert.equal(mixed.status, 200)
+    await mixed.json()
+    const only = await post([{ type: "image_url", image_url: { url: current } }])
+    assert.equal(only.status, 200)
+    await only.json()
+    assert.equal(calls[0].prompt, "CURRENT_TEXT")
+    assert.equal(calls[1].prompt, "")
+    for (const call of calls) {
+      assert.equal(call.images.length, 1)
+      assert.deepEqual(call.images[0].bytes, png)
+      assert.equal(call.images[0].mime, "image/png")
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve))
     rmSync(tmpDir, { recursive: true, force: true })
