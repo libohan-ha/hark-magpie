@@ -1,4 +1,4 @@
-// User and ordinary assistant messages → the text typed into the web page.
+// The latest user message → the text typed into the web page.
 
 export class PromptError extends Error {}
 
@@ -27,20 +27,9 @@ function text(content) {
 
 export function buildPrompt(messages) {
   if (!Array.isArray(messages) || messages.length === 0) throw new PromptError("messages is empty")
-  const turns = []
-  for (const message of messages) {
-    if (!message || typeof message !== "object") throw new PromptError("unsupported message")
-    const role = String(message.role || "").trim().toLowerCase()
-    if (role !== "user" && role !== "assistant") continue
-    const body = text(message.content).trim()
-    if (!body) continue
-    turns.push([role, body])
-  }
-  if (!turns.some(([role]) => role === "user")) throw new PromptError("no user message to send")
-  const cut = turns.findLastIndex(([role]) => role === "assistant")
-  const last = turns.slice(cut + 1).map(([, body]) => body).join("\n\n")
-  if (turns.length === 1 && turns[0][0] === "user") return { full: turns[0][1], last, turns: 1 }
-  const blocks = []
-  for (const [role, body] of turns) blocks.push(`${role === "assistant" ? "助手" : "用户"}：\n${body}`)
-  return { full: blocks.join("\n\n"), last, turns: turns.length }
+  const latest = messages.findLast((message) => message && typeof message === "object" && String(message.role || "").trim().toLowerCase() === "user")
+  if (!latest) throw new PromptError("no user message to send")
+  const body = text(latest.content).trim()
+  if (!body) throw new PromptError("no user message to send")
+  return { full: body, last: body, turns: 1 }
 }

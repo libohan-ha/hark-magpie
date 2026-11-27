@@ -219,7 +219,7 @@ export function fitWithinLimit(full, last = "", limit = HARK_MAX_CHARS) {
 export function splitForInput(full, last = "", limit = HARK_MAX_CHARS) {
   const f = String(full || "")
   if (f.length <= limit) return { text: f, attachmentText: "" }
-  const lead = "请先完整阅读随附的 prompt-context.txt 文件（包含本次对话的历史上下文），并处理下面当前请求：\n\n"
+  const lead = "请先完整阅读随附的 prompt-context.txt 文件，并处理下面当前请求：\n\n"
   const budget = Math.max(1000, limit - lead.length)
   const l = String(last || "").trim()
   const body = l

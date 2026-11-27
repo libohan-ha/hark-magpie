@@ -15,12 +15,13 @@ import { dataDir, engineKey, writePrivate } from "../engine/paths.mjs"
 import { Store, parseCookieString } from "../engine/store.mjs"
 import { VERSION } from "../engine/version.mjs"
 
-test("prompt: relays only user and ordinary assistant turns without agent instructions or tool rounds", () => {
+test("prompt: relays only the complete latest user message without history or labels", () => {
   const lone = buildPrompt([{ role: "user", content: "hello" }])
   assert.equal(lone.full, "hello")
   assert.equal(lone.last, "hello")
   assert.equal(lone.turns, 1)
 
+  const latest = "first line of the current request\nsecond line, with another sentence."
   const multi = buildPrompt([
     { role: "system", content: "UPSTREAM_SYSTEM_MARKER" },
     { role: "developer", content: "UPSTREAM_DEVELOPER_MARKER" },
@@ -28,24 +29,28 @@ test("prompt: relays only user and ordinary assistant turns without agent instru
     { role: "assistant", content: "answer" },
     { role: "assistant", content: "", tool_calls: [{ id: "call-1", function: { name: "shell", arguments: "UPSTREAM_TOOL_CALL_MARKER" } }] },
     { role: "tool", tool_call_id: "call-1", content: "UPSTREAM_TOOL_RESULT_MARKER" },
-    { role: "user", content: "followup" },
+    { role: "user", content: latest },
+    { role: "assistant", content: "TRAILING_ASSISTANT_MARKER" },
+    { role: "tool", content: "TRAILING_TOOL_MARKER" },
   ])
-  assert.match(multi.full, /用户：\nquestion/)
-  assert.match(multi.full, /助手：\nanswer/)
-  assert.match(multi.full, /用户：\nfollowup/)
-  assert.doesNotMatch(multi.full, /UPSTREAM_(SYSTEM|DEVELOPER|TOOL_CALL|TOOL_RESULT)_MARKER/)
-  assert.equal(multi.last, "followup")
-  assert.equal(multi.turns, 3)
+  assert.equal(multi.full, latest)
+  assert.doesNotMatch(multi.full, /question|answer|UPSTREAM|TRAILING|用户：|助手：/)
+  assert.equal(multi.last, latest)
+  assert.equal(multi.turns, 1)
 })
 
-test("prompt: preserves user-authored code and markup verbatim and rejects agent-only input", () => {
+test("prompt: preserves user content and never falls back when the latest user is empty or unsupported", () => {
   const userText = 'Explain <tool_call>{"name":"USER_XML_MARKER"}</tool_call> and ```tool_call\nUSER_CODE_MARKER\n```'
   assert.equal(buildPrompt([{ role: "user", content: userText }]).full, userText)
+  const mixed = buildPrompt([{ role: "user", content: [{ type: "text", text: "mixed " }, { type: "input_text", text: "content" }] }])
+  assert.equal(mixed.full, "mixed content")
   assert.throws(() => buildPrompt([
     { role: "system", content: "UPSTREAM_SYSTEM_MARKER" },
     { role: "assistant", content: "answer without a user" },
     { role: "tool", content: "UPSTREAM_TOOL_RESULT_MARKER" },
   ]), /no user message/)
+  assert.throws(() => buildPrompt([{ role: "user", content: "DO_NOT_RESEND_OLD_QUESTION" }, { role: "assistant", content: "old answer" }, { role: "user", content: "" }]), /no user message/)
+  assert.throws(() => buildPrompt([{ role: "user", content: "DO_NOT_RESEND_OLD_QUESTION" }, { role: "user", content: { type: "text", text: "unsupported" } }]), /unsupported message content/)
 })
 
 test("settle: streams delta and settles on final", () => {
@@ -509,7 +514,7 @@ test("server: POST /v1/import syncs live store and closes stale account on re-im
   }
 })
 
-test("server: pure chat strips agent payloads before long attachments and returns plain text", async () => {
+test("server: sends only the latest user message in short text and long attachments", async () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "hark-pure-chat-"))
   const store = new Store(path.join(tmpDir, "accounts.json"))
   const account = store.add({ "__Secure-hark.session_token": "test-token" }, { "__Secure-hark.session_token": 1800000000 }, "Tester", "test-user")
@@ -542,6 +547,8 @@ test("server: pure chat strips agent payloads before long attachments and return
     { role: "assistant", content: "keep this assistant text", tool_calls: [{ id: "call-1", function: { name: "shell", arguments: "UPSTREAM_TOOL_CALL_MARKER" } }] },
     { role: "tool", tool_call_id: "call-1", content: "UPSTREAM_TOOL_RESULT_MARKER" },
     { role: "user", content: "USER_QUESTION_MARKER" },
+    { role: "assistant", content: "TRAILING_ASSISTANT_MARKER" },
+    { role: "tool", content: "TRAILING_TOOL_MARKER" },
   ]
   const tools = [{ type: "function", function: { name: "UPSTREAM_TOOL_DEFINITION_MARKER", description: "agent only" } }]
 
@@ -567,16 +574,20 @@ test("server: pure chat strips agent payloads before long attachments and return
 
     for (const plan of outbound) {
       const sent = `${plan.text}\n${plan.attachmentText}`
-      assert.doesNotMatch(sent, /UPSTREAM_[A-Z_]+_MARKER/)
+      assert.doesNotMatch(sent, /UPSTREAM|TRAILING|first user|ordinary history|keep this assistant text/)
       assert.match(sent, /USER_QUESTION_MARKER|USER_LONG_START_MARKER/)
-      assert.match(sent, /ordinary history|USER_LONG_END_MARKER/)
+      assert.match(sent, /USER_QUESTION_MARKER|USER_LONG_END_MARKER/)
     }
-    assert.ok(outbound[2].attachmentText.includes("USER_LONG_END_MARKER"))
-    assert.ok(outbound[2].attachmentText.length > HARK_MAX_CHARS)
+    assert.equal(outbound[0].text, "USER_QUESTION_MARKER")
+    assert.equal(outbound[0].attachmentText, "")
+    assert.equal(outbound[2].attachmentText, longUser)
 
     const empty = await chat({ messages: [{ role: "system", content: "UPSTREAM_SYSTEM_MARKER" }, { role: "tool", content: "UPSTREAM_TOOL_RESULT_MARKER" }], tools, stream: false })
     assert.equal(empty.status, 400)
     assert.match((await empty.json()).error.message, /no user message/)
+    const emptyLatest = await chat({ messages: [{ role: "user", content: "DO_NOT_RESEND_OLD_QUESTION" }, { role: "assistant", content: "old answer" }, { role: "user", content: [] }], stream: true })
+    assert.equal(emptyLatest.status, 400)
+    assert.match((await emptyLatest.json()).error.message, /no user message/)
     assert.equal(outbound.length, 3)
   } finally {
     await new Promise((resolve) => server.close(resolve))
