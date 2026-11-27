@@ -372,6 +372,59 @@ test("hark: POLL_JS ignores prior-turn OK and joins multi-entry text + code card
   assert.equal(done.txt, "这是基础示例：\n\nLangChain\nfrom langchain_openai import ChatOpenAI")
 })
 
+test("hark: POLL_JS waits for complete summary-card Markdown and preserves multi-block order", () => {
+  const card = (markdown) => {
+    const props = { children: [{ props: {} }, [{ props: { title: "同类练习" } }, { props: { markdown } }]] }
+    return {
+      innerText: "同类练习\n第 1 题预览\n第 2 题预览",
+      __reactProps$test: props,
+    }
+  }
+  const makeEntry = ({ id, text, summary }) => ({
+    innerText: text,
+    querySelector: (selector) => {
+      if (selector === '[data-testid="message-bubble"]') return { getAttribute: (name) => name === "data-bubble-id" ? id : "text" }
+      if (selector === '[data-testid="message-text"]') return { innerText: text }
+      if (selector === "._151xtfxe") return null
+      if (selector === '[data-artifact-card="true"]') return summary ?? null
+      return null
+    },
+  })
+  const runPoll = (entries) => {
+    const list = { scrollHeight: 100, clientHeight: 100, querySelectorAll: () => entries }
+    const doc = {
+      body: list,
+      querySelector: (selector) => {
+        if (selector === '[data-testid="message-list"]') return list
+        if (selector === '[data-testid="send-button"]') return { getAttribute: () => "false", disabled: false }
+        return null
+      },
+    }
+    return JSON.parse(new Function("document", `return ${POLL_JS(["old-user", "old-bot"])}`)(doc))
+  }
+  const newUser = makeEntry({ id: "new-user", text: "出题" })
+  newUser.querySelector = ((original) => (selector) => selector === "._151xtfxe" ? {} : original(selector))(newUser.querySelector)
+  const intro = makeEntry({ id: "intro", text: "答案在最后。" })
+  const artifact = makeEntry({ id: "artifact", text: "", summary: card("") })
+  const ending = makeEntry({ id: "ending", text: "请完成后告诉我。" })
+  const entries = [newUser, intro, artifact, ending]
+
+  const preview = runPoll(entries)
+  assert.equal(preview.txt, "答案在最后。")
+  assert.equal(preview.streaming, true)
+
+  const completeMarkdown = "## 第 1 题\n完整选项\n\n## 第 2 题\n完整题干\n\n## 第 3 题\n完整题干\n\n## 第 4 题\n完整题干\n\n## 答案\n全部答案"
+  artifact.querySelector = ((original) => (selector) => selector === '[data-artifact-card="true"]' ? card(completeMarkdown) : original(selector))(artifact.querySelector)
+  const completed = runPoll(entries)
+  assert.equal(completed.txt, `答案在最后。\n\n同类练习\n\n${completeMarkdown}\n\n请完成后告诉我。`)
+  assert.equal(completed.streaming, false)
+
+  const growing = settle(preview.txt, completed.txt)
+  assert.equal(growing.sent, completed.txt)
+  assert.equal(growing.delta, "\n\n同类练习\n\n" + completeMarkdown + "\n\n请完成后告诉我。")
+  assert.equal(settle(completed.txt, completed.txt, true).delta, "")
+})
+
 test("hark: splitForInput and fitWithinLimit keep composer text below 40k limit", () => {
   const small = splitForInput("hello", "hello")
   assert.equal(small.text, "hello")

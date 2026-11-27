@@ -321,6 +321,7 @@ export const POLL_JS = (seenIds = []) => `(function(seenList){
 
   // Gather ALL assistant entries after the new user message (handles intro text + code cards).
   var botEntries = [];
+  var pendingSummary = false;
   for (var j = newUserIdx + 1; j < entries.length; j++) {
     if (entries[j].querySelector('._151xtfxe')) break;
     botEntries.push(entries[j]);
@@ -337,6 +338,21 @@ export const POLL_JS = (seenIds = []) => `(function(seenList){
     var b = e.querySelector('[data-testid="message-bubble"]');
     var kind = b ? (b.getAttribute('data-bubble-kind') || '') : '';
     if (kind === 'streaming') anyStreamingBubble = true;
+    var card = e.querySelector('[data-artifact-card="true"]');
+    if (card) {
+      var propKey = Object.keys(card).find(function(key) { return key.startsWith('__reactProps'); });
+      var props = propKey ? card[propKey] : null;
+      var children = props && Array.isArray(props.children) ? props.children.flat(Infinity) : [];
+      var body = children.find(function(child) { return child && child.props && typeof child.props.markdown === 'string'; });
+      var title = children.find(function(child) { return child && child.props && typeof child.props.title === 'string'; });
+      var markdown = body ? body.props.markdown.trim() : '';
+      if (markdown) parts.push([title ? title.props.title.trim() : '', markdown].filter(Boolean).join('\\n\\n'));
+      else {
+        pendingSummary = true;
+        break;
+      }
+      continue;
+    }
     var textEl = e.querySelector('[data-testid="message-text"]') || e;
     var t = textEl ? (textEl.innerText || '').trim() : '';
     if (t) parts.push(t);
@@ -346,7 +362,7 @@ export const POLL_JS = (seenIds = []) => `(function(seenList){
   var sendBtn = document.querySelector('[data-testid="send-button"]');
   var btnBusy = sendBtn ? (sendBtn.getAttribute('aria-busy') === 'true' || sendBtn.disabled) : false;
   var stopBtn = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]');
-  var streaming = anyStreamingBubble || !!stopBtn || btnBusy;
+  var streaming = pendingSummary || anyStreamingBubble || !!stopBtn || btnBusy;
 
   return JSON.stringify({
     cnt: botEntries.length,
